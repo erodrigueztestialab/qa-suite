@@ -162,3 +162,40 @@ test('V10: caso que no aporta cobertura (lo que cubre y verifica ya esta en otro
   var distinto = '\n' + caso('CP_7', ['CA_1'], 'Monto dentro del límite', 'Monto igual al máximo', ['Registrar una solicitud con monto igual al máximo >> La solicitud queda en estado pendiente de revisión']);
   assert.ok(!has(validate(CASES_OK + distinto), 'V10', 'CP_7'), 'verifica algo distinto: no es duplicado');
 });
+
+test('V13: el Requisito cita un codigo de pendiente (DEP-XX)', function(){
+  var res = validate(seed('Requisito: CA_4', 'Requisito: CA_4, DEP-01'));
+  assert.ok(has(res, 'V13', 'CP_4'));
+  assert.ok(!has(validate(CASES_OK), 'V13'));
+});
+
+test('V14: dos casos con el mismo titulo', function(){
+  var res = validate(seed('Caso: Adjuntar el máximo de soportes permitido', 'Caso: Aprobación automática con monto dentro del límite'));
+  assert.ok(has(res, 'V14', 'CP_1') && has(res, 'V14', 'CP_5'));
+  assert.ok(!has(validate(CASES_OK), 'V14'));
+});
+
+test('V15: "Condicionado a" repetido en el titulo y en el Objetivo', function(){
+  var res = validate(seed('cuando DEP-01 esté definida.', 'cuando DEP-01 esté definida. Condicionado a DEP-01'));
+  assert.ok(has(res, 'V15', 'CP_4'));
+  assert.ok(!has(validate(CASES_OK), 'V15'));
+});
+
+test('V16: caso cuyos pasos solo revisan un manual o documento', function(){
+  var doc = [
+    '### CP_1 [src: CA_1] [cubre: CA_1]',
+    'Requisito: CA_1',
+    'Tipo: Func',
+    'Complejidad: Baja',
+    'Escenario: x',
+    'Caso: Revisar el soporte de mensajes',
+    'Objetivo: Verificar los mensajes.',
+    'Pasos:',
+    '1. Abrir el manual de integración del proveedor >> Se ve la lista de mensajes.',
+    '2. Revisar la documentación del servicio >> Se confirma el formato.',
+    '',
+  ].join('\n');
+  assert.ok(has(validate(doc), 'V16', 'CP_1'));
+  var mixto = doc.replace('2. Revisar la documentación del servicio', '2. Dar clic en Guardar');
+  assert.ok(!has(validate(mixto), 'V16', 'CP_1'), 'con un paso sobre el sistema no aplica');
+});

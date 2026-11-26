@@ -35,7 +35,7 @@ Tipo: Funcional
 Complejidad: Medio
 Escenario: Notificación por canal móvil
 Caso: Notificación al Aprobador por el canal móvil de NotiPlus. Condicionado a DEP-01
-Objetivo: Verificar que el Aprobador recibe la notificación por el canal móvil de NotiPlus cuando DEP-01 esté definida. Condicionado a DEP-01
+Objetivo: Verificar que el Aprobador recibe la notificación por el canal móvil de NotiPlus cuando DEP-01 esté definida.
 Pasos:
 1. Aprobar una solicitud de reembolso >> La solicitud queda aprobada
 2. Revisar el canal móvil del Aprobador >> El Aprobador recibe la notificación por el canal móvil de NotiPlus según lo que defina DEP-01

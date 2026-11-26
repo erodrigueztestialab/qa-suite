@@ -163,7 +163,24 @@ function isExclusion(it) { return /exclu/i.test(it.tipo); }
 // proyecto, decisiones tecnicas del equipo de desarrollo e indicaciones sobre como
 // probar. No generan CA, RN ni ESC; si estan pendientes, van en un riesgo.
 var CONTEXT_TIPO_RE = /^(objetivo|contexto|tarea|decision|indicacion)/;
-function isContext(it) { return !!it && CONTEXT_TIPO_RE.test(norm(it.tipo).trim()); }
+// Una Dependencia ya DEFINIDA (lo que un tercero entrego, confirmo o soporta) es un hecho
+// resuelto, no comportamiento del sistema: tambien cuenta como contexto.
+function isContext(it) {
+  if (!it) return false;
+  var tipo = norm(it.tipo).trim();
+  return CONTEXT_TIPO_RE.test(tipo) || (/^depend/.test(tipo) && it.estado === 'DEFINIDO');
+}
+// Pendiente de proyecto, no del sistema: accesos, credenciales, habilitaciones, licencias,
+// ambientes de prueba o asignar a una persona o equipo. Va en un riesgo o un supuesto.
+var PROJECT_TASK_RE = /\b(accesos?|credenciales|habilitad[oa]s?|licencias?|asignacion de (un|una)|asignar (un|una)|ambiente de pruebas|entorno de pruebas|plataforma de pruebas|estimacion)\b/;
+// Pendiente que decide como se comporta el sistema (que muestra, guarda, calcula, valida,
+// envia, conserva o cuando se ejecuta): cualquier tipo de comportamiento que no sea
+// contexto, exclusion, riesgo o supuesto, ni un pendiente de proyecto.
+function decidesBehavior(it) {
+  if (!it || it.estado !== 'PENDIENTE' || isExclusion(it) || isContext(it)) return false;
+  if (/^(riesgo|supuesto)/.test(norm(it.tipo).trim())) return false;
+  return !PROJECT_TASK_RE.test(norm(it.condicion));
+}
 function pendingLabel(p) { return p.ref || (p.contradiccion ? 'la contradiccion del item ' + p.n : 'item ' + p.n); }
 
 // RN que repite un CA: la mayoria de las palabras de contenido de la RN (raiz de 5
@@ -326,10 +343,14 @@ function validateHU(opts) {
         if (e.src.indexOf(p.n) >= 0) return true;
         return e.cubre.some(function(id){ return byId[id] && byId[id].src.indexOf(p.n) >= 0; });
       });
-      // Solo se exige si el pendiente gobierna comportamiento (lo cita un CA o una RN). Un
-      // pendiente que solo vive en un riesgo (accesos, ubicar codigo, una definicion del
-      // proyecto) no tiene nada observable que probar: pedirle escenario fabricaba casos.
-      var afectaComportamiento = A.items.some(function(i){ return (i.prefix === 'CA' || i.prefix === 'RN') && i.src.indexOf(p.n) >= 0; });
+      // Se exige si el pendiente gobierna comportamiento: lo cita un CA o una RN, o es de un
+      // tipo que decide como se comporta el sistema (decidesBehavior) aunque el HU lo haya
+      // dejado solo en un riesgo. Un pendiente de proyecto (accesos, credenciales, asignar
+      // personas, estimaciones, tareas) no tiene nada observable que probar: pedirle escenario
+      // fabricaba casos. Antes solo contaba lo que citaba un CA/RN, y los pendientes que el HU
+      // dejaba solo en un riesgo se quedaban sin escenario condicionado.
+      var afectaComportamiento = A.items.some(function(i){ return (i.prefix === 'CA' || i.prefix === 'RN') && i.src.indexOf(p.n) >= 0; }) ||
+        decidesBehavior(p);
       if (!condEsc && afectaComportamiento && !isExclusion(p) && !isContext(p)) {
         cobertura.pendientes.sinEscCondicionado.push(p.n);
         add('V3', 'advertencia', [], 'El pendiente ' + label + ' no tiene ningun escenario condicionado (si afecta comportamiento observable, debe tenerlo).');
@@ -559,6 +580,7 @@ module.exports = {
   applyContradictions: applyContradictions,
   isExclusion: isExclusion,
   isContext: isContext,
+  decidesBehavior: decidesBehavior,
   repeatsText: repeatsText,
   parseTracedAnalysis: parseTracedAnalysis,
   parseSection: parseSection,

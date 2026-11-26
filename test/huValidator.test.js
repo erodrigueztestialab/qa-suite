@@ -231,15 +231,43 @@ test('V13: etiquetas internas del inventario en el texto', function(){
   assert.ok(!hasFinding(validate(HU_OK), 'V13'));
 });
 
-test('V16: RN que solo dice que algo no esta definido; V3 no pide escenario a un pendiente que solo vive en un riesgo', function(){
+test('V16: RN que solo dice que algo no esta definido', function(){
   var hu = seed('RN_4 | El Solicitante puede adjuntar hasta 3 soportes por solicitud. [src: 4]', 'RN_4 | El formato de los soportes no está definido. Condicionado a DEP-01 [src: 4, 5]');
   assert.ok(hasFinding(validate(hu), 'V16', 'RN_4'));
   assert.ok(!hasFinding(validate(HU_OK), 'V16'));
-  // DEP-01 deja de estar en CA/RN (solo en R_1): ya no se le exige escenario condicionado.
+});
+
+test('V3: un pendiente que decide comportamiento exige escenario condicionado aunque el HU lo deje solo en un riesgo', function(){
+  // DEP-01 (item 5, Dependencia sobre como se notifica) queda solo en R_1: antes no se le exigia escenario.
   var soloRiesgo = HU_OK.split('\n').filter(function(l){ return !/^(CA_4|ESC_4) /.test(l); }).join('\n');
   var res = validate(soloRiesgo);
-  assert.ok(res.cobertura.pendientes.sinEscCondicionado.indexOf(5) < 0, 'pendiente solo en riesgo: sin escenario exigido');
+  assert.ok(res.cobertura.pendientes.sinEscCondicionado.indexOf(5) >= 0, 'pendiente de comportamiento solo en riesgo: se exige');
+  assert.ok(res.hallazgos.some(function(h){ return h.codigo === 'V3' && /DEP-01 no tiene ningun escenario condicionado/.test(h.mensaje); }));
   assert.ok(validate(HU_OK.replace('Condicionado a DEP-01 [src: 5] [cubre: CA_4]', '[src: 1] [cubre: CA_4]')).cobertura.pendientes.sinEscCondicionado.indexOf(5) >= 0, 'si lo cita un CA, se exige');
+  assert.ok(validate(HU_OK).cobertura.pendientes.sinEscCondicionado.indexOf(5) < 0, 'con su escenario condicionado, no hay hallazgo');
+});
+
+test('V3: un pendiente de proyecto (acceso, asignar personas, tarea) no exige escenario', function(){
+  var soloRiesgo = HU_OK.split('\n').filter(function(l){ return !/^(CA_4|ESC_4) /.test(l); }).join('\n');
+  var acceso = INVENTORY.replace('La notificación al Aprobador por el canal móvil depende de la integración con NotiPlus, por definir.',
+    'El acceso al ambiente de pruebas de NotiPlus aún no está habilitado.');
+  assert.ok(validate(soloRiesgo, { inventory: acceso }).cobertura.pendientes.sinEscCondicionado.indexOf(5) < 0, 'acceso: va en riesgo');
+  var asignar = INVENTORY.replace('La notificación al Aprobador por el canal móvil depende de la integración con NotiPlus, por definir.',
+    'La asignación de un técnico de NotiPlus para apoyar la integración queda por confirmar.');
+  assert.ok(validate(soloRiesgo, { inventory: asignar }).cobertura.pendientes.sinEscCondicionado.indexOf(5) < 0, 'asignar personas: va en riesgo');
+  var tarea = INVENTORY.replace('5 | Dependencia | PENDIENTE', '5 | Tarea | PENDIENTE');
+  assert.ok(validate(soloRiesgo, { inventory: tarea }).cobertura.pendientes.sinEscCondicionado.indexOf(5) < 0, 'tarea: no es comportamiento');
+});
+
+test('Dependencia DEFINIDA es un hecho resuelto: cuenta como contexto y no genera CA/RN (V14)', function(){
+  var inv = V.parseInventory('1 | Dependencia | DEFINIDO | DEP-01 | El proveedor confirmó que su API soporta los mensajes A, B y C.\n' +
+    '2 | Dependencia | PENDIENTE | DEP-02 | Se define si el sistema notifica al Aprobador al confirmar.\n3 | Regla | DEFINIDO | | El sistema guarda la solicitud.');
+  assert.ok(V.isContext(inv.items[0]), 'dependencia definida = contexto');
+  assert.ok(!V.isContext(inv.items[1]), 'dependencia pendiente no lo es');
+  assert.ok(V.decidesBehavior(inv.items[1]) && !V.decidesBehavior(inv.items[0]) && !V.decidesBehavior(inv.items[2]));
+  var invText = INVENTORY.replace('---GLOSARIO---', '9 | Dependencia | DEFINIDO | DEP-09 | El proveedor confirmó que su API soporta los mensajes A, B y C.\n---GLOSARIO---');
+  var hu = HU_OK.replace('---RIESGOS---', 'RN_6 | La API del proveedor soporta los mensajes A, B y C. [src: 9]\n---RIESGOS---');
+  assert.ok(hasFinding(validate(hu, { inventory: invText }), 'V14', 'RN_6'));
 });
 
 test('applyContradictions: marca la contradiccion citada y condiciona los demas items', function(){
