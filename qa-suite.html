@@ -3507,6 +3507,22 @@ function parseStepsFromExcelCells(pasosCell, resultadosCell) {
   return steps;
 }
 
+// Los casos del Excel se AÑADEN: los actuales no se tocan (estado, veredicto, evidencia y
+// bugs cuelgan de cada caso y de su ID). Los repetidos (mismo escenario, caso y pasos) se
+// omiten, y los nuevos siguen la numeracion despues del CP_N mas alto.
+function mergeImportedCases(actuales, importados) {
+  var norm = function(t){ return String(t||'').replace(/\s+/g,' ').trim().toLowerCase(); };
+  var clave = function(c){ return JSON.stringify([norm(c.escenario), norm(c.caso), (c.steps||[]).map(function(s){ return norm(s.paso); })]); };
+  var vistos = new Set(actuales.map(clave));
+  var ultimo = actuales.reduce(function(max, c){
+    var m = /^CP_(\d+)$/i.exec(String(c.id||'').trim());
+    return m ? Math.max(max, Number(m[1])) : max;
+  }, 0);
+  var nuevos = importados.filter(function(c){ return !vistos.has(clave(c)); });
+  nuevos.forEach(function(c){ c.id = 'CP_'+(++ultimo); });
+  return { nuevos: nuevos, omitidos: importados.length - nuevos.length };
+}
+
 async function importCasosExcel(input) {
   var file = input.files && input.files[0];
   input.value = '';
@@ -3520,8 +3536,7 @@ async function importCasosExcel(input) {
     var header = rows[0].map(function(h){ return String(h||'').trim(); });
     var headerOk = CASOS_EXCEL_HEADERS.every(function(h,i){ return header[i] === h; });
     if (!headerOk) throw new Error('Este archivo no tiene el formato esperado. Exporta uno nuevo desde "Excel" en Casos QA y compara la estructura de encabezados.');
-    if (S.cases.length > 0 && !confirm('Esto reemplaza TODOS los '+S.cases.length+' caso(s) actuales por los del archivo. ¿Continuar?')) return;
-    var nuevos = rows.slice(1).filter(function(r){ return r.some(function(v){ return String(v||'').trim(); }); }).map(function(r){
+    var leidos = rows.slice(1).filter(function(r){ return r.some(function(v){ return String(v||'').trim(); }); }).map(function(r){
       var tipo = r[2] === 'Func' ? 'Funcional' : r[2];
       return {
         id: r[0], requisito: r[1], tipo: tipo, escenario: r[3], caso: r[4], objetivo: r[5],
@@ -3529,16 +3544,24 @@ async function importCasosExcel(input) {
         complejidadEjecucion: 'Medio', status: 'todo', evidenceNames: [], verdict: null, verdictNote: null
       };
     });
-    if (!nuevos.length) throw new Error('No se encontro ningun caso en el archivo.');
-    S.cases = nuevos;
+    if (!leidos.length) throw new Error('No se encontro ningun caso en el archivo.');
+    var previos = S.cases.length;
+    var res = previos ? mergeImportedCases(S.cases, leidos) : { nuevos: leidos, omitidos: 0 };
+    var nota = res.omitidos ? ' '+res.omitidos+' ya existian y se omiten.' : '';
+    if (!res.nuevos.length) { toast('No hay casos nuevos en el archivo.'+nota,''); return; }
+    if (previos && !confirm('Se agregan '+res.nuevos.length+' caso(s) a los '+previos+' actuales, que no se modifican.'+nota+' ¿Continuar?')) return;
+    S.cases = S.cases.concat(res.nuevos);
     S.coverageVerified = null;
     S.casesExcelExported = false;
     // El Excel no trae marcas [src]/[cubre]: no se puede auditar contra el requerimiento.
-    S.casesAudit = { estado: 'IMPORTADO' };
-    S.casesAnalysisHash = S.analysisHash || null;
-    S.casesPlanHash = planHashOf();
+    // Con casos previos se conserva su auditoria, igual que al agregar un caso manual.
+    if (!previos) {
+      S.casesAudit = { estado: 'IMPORTADO' };
+      S.casesAnalysisHash = S.analysisHash || null;
+      S.casesPlanHash = planHashOf();
+    }
     _selectedCaseIds = {};
-    toast(nuevos.length+' caso(s) importado(s) desde Excel','ok');
+    toast(res.nuevos.length+' caso(s) agregado(s) desde Excel.'+nota,'ok');
     renderM3();
   } catch(e) {
     console.error('[importCasosExcel]', e);
