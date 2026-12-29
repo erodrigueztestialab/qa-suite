@@ -2688,12 +2688,114 @@ async function buildEvidenceDossierDocxBuffer(p) {
   return Packer.toBuffer(doc);
 }
 
+// ── Word de evidencia etiquetada (M5, fase 2) ─────────────────────────────────
+// Un bloque por grupo de pasos (como "Pasos 1 y 2", "Paso 3"), con sus capturas y leyendas, la tabla
+// Esperado vs Obtenido, el veredicto y las observaciones. Se arma solo con los datos del caso y sus
+// etiquetas: nada propio de un cliente o de un caso concreto.
+function stepsLabelEs(pasos) {
+  if (!pasos || !pasos.length) return 'Evidencia de apoyo';
+  if (pasos.length === 1) return 'Paso ' + pasos[0];
+  return 'Pasos ' + pasos.slice(0, -1).join(', ') + ' y ' + pasos[pasos.length - 1];
+}
+var ROL_LABEL_ES = { prueba: 'prueba', preparacion: 'preparación', contexto: 'contexto' };
+// it.buffer = bytes de la imagen; pos/total = lugar de la imagen en la evidencia ya ordenada por el QA.
+function labeledImageChildren(it, pos, total) {
+  var cap = 'Imagen ' + pos + ' de ' + total + (it.leyenda ? ' -- ' + it.leyenda : '') + (it.rol && it.rol !== 'prueba' ? ' (' + (ROL_LABEL_ES[it.rol] || it.rol) + ')' : '');
+  var out = [ new Paragraph({ keepNext: true, spacing: { before: 100, after: 40 }, children: [
+    new TextRun({ text: cap, italics: true, size: 18, font: DOCX_FONT }),
+  ] }) ];
+  try {
+    var dims = getImageDimensions(it.buffer) || { width: 800, height: 450 };
+    var scale = Math.min(500 / dims.width, 650 / dims.height, 1);
+    var type = (it.buffer[0] === 0x89 && it.buffer[1] === 0x50) ? 'png' : 'jpg';
+    out.push(new Paragraph({ children: [ new ImageRun({ data: it.buffer, type: type,
+      transformation: { width: Math.round(dims.width * scale), height: Math.round(dims.height * scale) } }) ] }));
+  } catch (e) {
+    console.warn('[labeledImageChildren] no se pudo incrustar la imagen', it.n, e.message);
+    out.push(docxPara('(no se pudo incrustar esta imagen)'));
+  }
+  return out;
+}
+function labeledResultTable(c) {
+  var steps = c.steps || [];
+  var verified = Array.isArray(c.stepVerdicts) && c.stepVerdicts.length === steps.length;
+  var header = new TableRow({ cantSplit: true, children: [
+    docxCell('#', { header: true, width: 6 }), docxCell('Esperado', { header: true, width: 32 }),
+    docxCell('Obtenido', { header: true, width: 50 }), docxCell('Resultado', { header: true, width: 12 }),
+  ] });
+  var body = steps.length ? steps.map(function(s, i) {
+    var res = verified ? (c.stepVerdicts[i] ? 'Exitoso' : 'Fallido') : 'Sin verificar';
+    var obt = (c.stepReasons && c.stepReasons[i]) || (verified ? '' : '--');
+    return new TableRow({ cantSplit: true, children: [
+      docxCell(String(i + 1), { width: 6 }), docxCell(s.resultado || '-', { width: 32 }), docxCell(obt, { width: 50 }), docxCell(res, { width: 12 }),
+    ] });
+  }) : [ new TableRow({ cantSplit: true, children: [ docxCell('-', { width: 6 }), docxCell('(sin pasos definidos)', { width: 32 }), docxCell('-', { width: 50 }), docxCell('-', { width: 12 }) ] }) ];
+  return new Table({ width: { size: 100, type: WidthType.PERCENTAGE }, rows: [header].concat(body) });
+}
+function labeledCaseChildren(c, opts) {
+  opts = opts || {};
+  var items = c.items || [];
+  var out = [
+    new Paragraph({ keepNext: true, keepLines: true, pageBreakBefore: !!opts.pageBreak, spacing: { before: 100, after: 60 }, children: [
+      new TextRun({ text: (c.id || '-') + ' -- ' + (c.caso || '-'), bold: true, size: 28, color: DOCX_NAVY, font: DOCX_FONT }),
+    ] }),
+  ];
+  if (c.contexto) out.push(new Paragraph({ spacing: { after: 100 }, children: [ new TextRun({ text: c.contexto, italics: true, size: 20, font: DOCX_FONT }) ] }));
+  if (c.objetivo) out.push(docxLabelPara('Objetivo', c.objetivo));
+  var pos = 0;
+  groupItemsByStep(items).forEach(function(g) {
+    out.push(docxSubheading(stepsLabelEs(g.pasos)));
+    g.pasos.forEach(function(p) {
+      var s = (c.steps || [])[p - 1];
+      if (s) out.push(new Paragraph({ keepNext: true, spacing: { after: 40 }, children: [
+        new TextRun({ text: p + '. ' + (s.paso || ''), size: 20, font: DOCX_FONT }) ] }));
+    });
+    g.items.forEach(function(it) { pos++; out = out.concat(labeledImageChildren(it, pos, items.length)); });
+  });
+  out.push(docxSubheading('Esperado vs Obtenido'));
+  out.push(labeledResultTable(c));
+  if (c.verdict) out.push(docxLabelPara('Veredicto', (c.verdict === 'PASS' ? 'Exitoso' : 'Fallido')));
+  else if (c.statusLabel) out.push(docxLabelPara('Estado', c.statusLabel));
+  if (c.verdictNote) { out.push(docxSubheading('Observaciones')); out.push(docxPara(c.verdictNote)); }
+  return out;
+}
+// Agrupa las imagenes consecutivas con los mismos pasos, EN EL ORDEN dado (el del QA), sin reordenar.
+function groupItemsByStep(items) {
+  var groups = [];
+  items.forEach(function(it) {
+    var key = (it.pasos || []).join(',');
+    var last = groups[groups.length - 1];
+    if (last && last.key === key) last.items.push(it);
+    else groups.push({ key: key, pasos: (it.pasos || []).slice(), items: [it] });
+  });
+  return groups;
+}
+// cases = [{ id, caso, objetivo, steps, contexto, items:[{n,pasos,rol,leyenda,buffer}], verdict, stepVerdicts, stepReasons, verdictNote, statusLabel }]
+async function buildLabeledEvidenceDocxBuffer(cases, meta) {
+  cases = cases || []; meta = meta || {};
+  var children = [];
+  if (cases.length > 1) {
+    children.push(new Paragraph({ spacing: { before: 100, after: 60 }, children: [
+      new TextRun({ text: 'Evidencia por caso' + (meta.proyecto ? ' -- ' + meta.proyecto : ''), bold: true, size: 30, color: DOCX_NAVY, font: DOCX_FONT }) ] }));
+    if (meta.fecha) children.push(docxLabelPara('Fecha', meta.fecha));
+    children.push(docxLabelPara('Casos incluidos', String(cases.length)));
+  }
+  cases.forEach(function(c, i) { children = children.concat(labeledCaseChildren(c, { pageBreak: i > 0 })); });
+  if (!cases.length) children.push(docxPara('No hay casos con evidencia etiquetada para incluir.'));
+  var hf = docxHeaderFooter(cases.length > 1 ? 'Evidencia por caso' : 'Evidencia del caso');
+  var doc = new Document({
+    styles: { default: { document: { run: { font: DOCX_FONT, size: 21, language: { value: DOCX_LANG } } } } },
+    sections: [ { properties: {}, headers: { default: hf.header }, footers: { default: hf.footer }, children: children } ],
+  });
+  return Packer.toBuffer(doc);
+}
+
 // ── Build prompt: Veredicto de evidencia (Ejecucion y Evidencias) ──────────────
 // Vision sobre una o mas imagenes de evidencia, mismo patron @ruta/Read-tool que
 // buildVisionPrompt/buildDocxAnalysisPrompt. Veredicto binario (PASS/FAIL): si la
 // evidencia no confirma con certeza el resultado esperado, el caso es FAIL --
 // TestiAlab no quiere un tercer estado ambiguo aca, el QA revisa la justificacion.
-function buildEvidenceVerdictPrompt(caseData, filePaths, engine, textEvidence) {
+function buildEvidenceVerdictPrompt(caseData, filePaths, engine, textEvidence, labeled) {
   caseData = caseData || {};
   textEvidence = textEvidence || [];
   var steps = caseData.steps || [];
@@ -2717,6 +2819,21 @@ function buildEvidenceVerdictPrompt(caseData, filePaths, engine, textEvidence) {
     ? '\nEVIDENCIA EN TEXTO (' + textEvidence.length + ' documento(s) DOCX/TXT, ya extraido):\n' +
       textEvidence.map(function(t){ return '--- ' + t.filename + ' ---\n' + t.text; }).join('\n\n') + '\n'
     : '';
+  // Con etiquetas (paso 1 de 2 hecho y revisado por el QA): TODAS las capturas van numeradas igual que en las
+  // etiquetas y se dice cual respalda cada paso. Las etiquetas orientan; la prueba sigue siendo lo que se ve.
+  var labelsBlock = '';
+  if (labeled && labeled.images && labeled.images.length && labeled.labels) {
+    var lim = labeled.images.slice().sort(function(a, b){ return a.n - b.n; });
+    fileRefs = '';
+    hasDocxImages = true;
+    docxImageRefs = 'IMAGENES DE LA EVIDENCIA (' + lim.length + '). Lee TODAS con tu herramienta de lectura de archivos, en paralelo y sobre estas rutas exactas, antes de responder:\n' +
+      lim.map(function(im){ return 'IMAGEN ' + im.n + ': ' + im.path; }).join('\n');
+    labelsBlock = '\nETIQUETAS DE LA EVIDENCIA (propuestas por la IA y revisadas por el QA, en el orden en que se presentan):\n' +
+      (labeled.labels.contexto ? 'Contexto: ' + labeled.labels.contexto + '\n' : '') +
+      (labeled.labels.items || []).map(function(it){
+        return 'IMAGEN ' + it.n + ' | pasos: ' + ((it.pasos || []).join(', ') || 'ninguno') + ' | rol: ' + (it.rol || 'contexto') + ' | leyenda: ' + (it.leyenda || '-');
+      }).join('\n') + '\n';
+  }
   var totalEvidencia = filePaths.length + textEvidence.length;
   return [
     'Eres un QA Tester senior verificando el resultado de un caso de prueba a partir de '+(totalEvidencia>1?'varias evidencias (capturas de pantalla, PDF y/o documentos de texto).':'una evidencia (captura de pantalla, PDF o documento de texto).'),
@@ -2729,6 +2846,7 @@ function buildEvidenceVerdictPrompt(caseData, filePaths, engine, textEvidence) {
     fileRefs,
     docxImageRefs,
     textEvidenceBlock,
+    labelsBlock,
     '',
     'INSTRUCCIONES CRITICAS:',
     '1. Primero evalua si la evidencia CORRESPONDE al caso: si la(s) imagen(es) no tienen relacion alguna con el objetivo/pasos',
@@ -2741,6 +2859,11 @@ function buildEvidenceVerdictPrompt(caseData, filePaths, engine, textEvidence) {
     '   "OK" o "se muestra el mensaje X" no basta si la captura no lo muestra.',
     '2.2 Marca FAIL en un paso si la captura contradice la leyenda, o si en la captura NO se puede ver lo que la leyenda afirma',
     '   (el check, el mensaje, el estado o el dato citado). Una leyenda sin respaldo visual no cumple el paso.',
+  ] : []).concat(labelsBlock ? [
+    '2.3 Usa las ETIQUETAS para saber que capturas mirar en cada paso: el rol "prueba" es la captura que debe mostrar el resultado',
+    '   esperado; "preparacion" y "contexto" solo orientan. Si un paso no tiene ninguna captura con rol "prueba", no puedes darlo por',
+    '   cumplido: marcalo FAIL diciendo que falta su captura. Las etiquetas pueden estar equivocadas: si una no corresponde a lo que',
+    '   se ve, ignorala y dilo en OBSERVACIONES.',
   ] : []).concat([
     '3. Al comparar, distingue el DATO de ejemplo (un correo, nombre, ID, monto o fecha concreta escrita en el paso solo para',
     '   ilustrar el caso) de la ASERCION FUNCIONAL real que el paso quiere validar. El centro de la prueba es la funcionalidad,',
@@ -4223,6 +4346,61 @@ app.post('/api/export-cert-pdf', async function(req, res) {
     return res.status(500).json({ error: 'Error generando el PDF: ' + err.message });
   }
 });
+// Descarga el Word de evidencia etiquetada: un caso (Word por caso) o varios (consolidado). Recibe los
+// archivos originales de la evidencia y, por caso, sus etiquetas + que archivos le tocan (indices en `evidence`).
+// Las imagenes se vuelven a extraer con la misma numeracion del etiquetado, asi nada viaja en base64.
+var uploadMany = function(req, res, next) {
+  upload.array('evidence', 400)(req, res, function(err) {
+    if (!err) return next();
+    return res.status(400).json({ error: 'No se pudo recibir la evidencia: ' + err.message });
+  });
+};
+app.post('/api/export-evidence-labeled-docx', uploadMany, async function(req, res) {
+  var cleanupPaths = [];
+  var baseDir = fs.mkdtempSync(path.join(os.tmpdir(), 'evword-'));
+  function cleanup() {
+    (req.files || []).forEach(function(f){ fs.unlink(f.path, function(){}); });
+    cleanupPaths.forEach(function(p){ fs.unlink(p, function(){}); });
+    fs.rm(baseDir, { recursive: true, force: true }, function(){});
+  }
+  try {
+    var cases = [];
+    try { cases = JSON.parse(req.body.cases || '[]'); } catch (e) {}
+    var meta = {};
+    try { meta = JSON.parse(req.body.meta || '{}'); } catch (e) {}
+    if (!Array.isArray(cases) || !cases.length) return res.status(400).json({ error: 'No se recibio ningun caso.' });
+    var files = req.files || [];
+    var built = [];
+    for (var ci = 0; ci < cases.length; ci++) {
+      var c = cases[ci];
+      var dir = path.join(baseDir, 'caso' + ci);
+      fs.mkdirSync(dir);
+      var subset = (c.files || []).map(function(ix){ return files[ix]; }).filter(Boolean);
+      if (!subset.length) throw Object.assign(new Error('Al caso ' + (c.id || ci + 1) + ' no le llego ninguna evidencia.'), { userError: true });
+      var ing = await ingestEvidenceFiles(subset, dir, cleanupPaths, { numberAll: true });
+      var byN = {};
+      ing.allImages.forEach(function(im){ byN[im.n] = im.path; });
+      var items = (c.items || []).map(function(it){
+        if (!byN[it.n]) throw Object.assign(new Error('Las etiquetas del caso ' + (c.id || ci + 1) + ' ya no coinciden con su evidencia (falta la imagen ' + it.n + '). Vuelve a etiquetar.'), { userError: true });
+        return { n: it.n, pasos: it.pasos || [], rol: it.rol, leyenda: it.leyenda || '', buffer: fs.readFileSync(byN[it.n]) };
+      });
+      built.push({ id: c.id, caso: c.caso, objetivo: c.objetivo, steps: c.steps || [], contexto: c.contexto || '', items: items,
+        verdict: c.verdict || null, stepVerdicts: c.stepVerdicts || null, stepReasons: c.stepReasons || null, verdictNote: c.verdictNote || '', statusLabel: c.statusLabel || '' });
+    }
+    var buffer = await buildLabeledEvidenceDocxBuffer(built, meta);
+    cleanup();
+    var name = built.length === 1 ? 'Evidencia_' + String(built[0].id || 'caso').replace(/[^\w.-]+/g, '_') : 'Evidencia_consolidado';
+    res.setHeader('Content-Type', 'application/vnd.openxmlformats-officedocument.wordprocessingml.document');
+    res.setHeader('Content-Disposition', 'attachment; filename="' + name + '.docx"');
+    return res.send(buffer);
+  } catch (err) {
+    cleanup();
+    console.error('[/api/export-evidence-labeled-docx]', err.message);
+    if (err.userError) return res.status(400).json({ error: err.message });
+    return res.status(500).json({ error: 'Error generando el Word de evidencia: ' + err.message });
+  }
+});
+
 app.post('/api/export-evidence-dossier-docx', async function(req, res) {
   try {
     var buffer = await buildEvidenceDossierDocxBuffer(req.body || {});
@@ -4528,9 +4706,12 @@ app.post('/api/verify-evidence', evidenceUpload, async function(req, res) {
     fs.rm(evidenceDir, { recursive: true, force: true }, function(){});
   }
   try {
-    var ing = await ingestEvidenceFiles(req.files, evidenceDir, cleanupPaths);
+    var labels = null;
+    try { labels = JSON.parse(req.body.labels || 'null'); } catch (e) {}
+    if (labels && !Array.isArray(labels.items)) labels = null;
+    var ing = await ingestEvidenceFiles(req.files, evidenceDir, cleanupPaths, { numberAll: !!labels });
     var visionPaths = ing.visionPaths, loosePaths = ing.loosePaths, textEvidence = ing.textEvidence;
-    var prompt = buildEvidenceVerdictPrompt(caseData, loosePaths, engine, textEvidence);
+    var prompt = buildEvidenceVerdictPrompt(caseData, loosePaths, engine, textEvidence, labels ? { images: ing.allImages, labels: labels } : null);
     emitProgress(reqId, 30, 'Enviando a '+engineLabel+'...');
     var stageIdx = 0;
     var stages = [
@@ -4719,4 +4900,4 @@ app.listen(PORT, function() {
 });
 }
 
-module.exports = { extractDocx, docxOrderedContent, buildEvidenceVerdictPrompt, buildEvidenceLabelPrompt, MAX_DOCX_IMAGES };
+module.exports = { extractDocx, docxOrderedContent, buildEvidenceVerdictPrompt, buildEvidenceLabelPrompt, buildLabeledEvidenceDocxBuffer, stepsLabelEs, MAX_DOCX_IMAGES };
