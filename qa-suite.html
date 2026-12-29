@@ -2222,6 +2222,8 @@ function renameHistorySession(id) {
   var nuevo = prompt('Nombre de la sesion:', actual);
   if (nuevo === null || !nuevo.trim()) return;
   item.snapshot.S.reqDocName = nuevo.trim();
+  // En la sesion activa el nombre tambien vive en S: sin esto el autoguardado lo pisa con el viejo.
+  if (id === _currentHistoryId) S.reqDocName = nuevo.trim();
   dbPutHistory(item).then(renderHistorico).catch(function(e){ console.error('[renameHistorySession]', e); toast('No se pudo guardar el nuevo nombre.','err'); });
 }
 
