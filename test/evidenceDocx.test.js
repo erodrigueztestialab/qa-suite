@@ -201,3 +201,16 @@ test('docxOrderedContent: tablas por fila y sin marcadores cuando no se piden', 
     assert.strictEqual(r.imagePaths.length, 0);
   } finally { fs.rmSync(dir, { recursive: true, force: true }); }
 });
+
+test('buildEvidenceLabelPrompt lista las capturas numeradas, pide solo etiquetar (sin veredicto) y JSON', function() {
+  var p = proxy.buildEvidenceLabelPrompt(
+    { objetivo: 'Validar el login', steps: [{ paso: 'Abrir login', resultado: 'Se ve el formulario' }, { paso: 'Marcar el check', resultado: 'Queda marcado' }] },
+    [{ n: 1, path: '/tmp/a.png' }, { n: 2, path: '/tmp/b.png' }],
+    [{ filename: 'caso.docx', text: 'Paso 1 [IMAGEN 1] Paso 2 [IMAGEN 2]' }]
+  );
+  assert.ok(p.indexOf('IMAGEN 1: /tmp/a.png') >= 0 && p.indexOf('IMAGEN 2: /tmp/b.png') >= 0);
+  assert.ok(p.indexOf('1. Abrir login -- Resultado esperado: Se ve el formulario') >= 0);
+  assert.ok(p.indexOf('NO des veredicto') >= 0);
+  assert.ok(p.indexOf('"imagenes"') >= 0 && p.indexOf('[IMAGEN 1]') >= 0);
+  assert.ok(p.indexOf('PASS o FAIL') < 0, 'no debe pedir veredicto');
+});

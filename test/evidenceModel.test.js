@@ -41,3 +41,20 @@ test('groupByStep: agrupa consecutivas con los mismos pasos, como los bloques de
   assert.deepStrictEqual(g.map(function(x) { return x.items.map(function(i) { return i.n; }); }), [[1], [2, 3], [4], [5]]);
   assert.deepStrictEqual(g[1].pasos, [4]);
 });
+
+// ── Etiquetado (fase 2): lectura de la respuesta de la IA ──────────────────
+test('parseLabels: acepta JSON con ``` alrededor, normaliza pasos y completa las imagenes omitidas', function() {
+  var raw = 'Aqui va:\n```json\n{"contexto":" Flujo de login ","imagenes":[{"n":1,"pasos":[1,9],"rol":"prueba","leyenda":"Formulario"},{"n":3,"pasos":2,"rol":"rara","leyenda":"Mensaje"},{"n":7,"pasos":[1]}]}\n```';
+  var r = M.parseLabels(raw, 3, 3);
+  assert.strictEqual(r.contexto, 'Flujo de login');
+  assert.deepStrictEqual(r.items.map(function(i) { return i.n; }), [1, 2, 3]);
+  assert.deepStrictEqual(r.items[0].pasos, [1]);          // el paso 9 no existe
+  assert.deepStrictEqual(r.omitidas, [2]);                 // la IA no devolvio la 2; la 7 se descarta
+  assert.deepStrictEqual(r.items[1], { n: 2, pasos: [], rol: 'contexto', leyenda: '' });
+  assert.strictEqual(r.items[2].rol, 'prueba');            // rol invalido con paso -> prueba
+});
+
+test('parseLabels: sin JSON legible lanza error', function() {
+  assert.throws(function() { M.parseLabels('no se pudo', 2, 2); }, /JSON/);
+  assert.throws(function() { M.parseLabels('{malo', 2, 2); }, /JSON/);
+});

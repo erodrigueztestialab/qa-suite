@@ -40,6 +40,7 @@ const fs       = require('fs');
 const huValidator = require('./validators/huValidator.js');
 const planValidator = require('./validators/planValidator.js');
 const casesValidator = require('./validators/casesValidator.js');
+const evidenceModel = require('./validators/evidenceModel.js');
 const {
   Document, Packer, Paragraph, TextRun, HeadingLevel, Table, TableRow, TableCell,
   WidthType, ImageRun, AlignmentType, BorderStyle, ShadingType, Header, Footer, PageNumber,
@@ -2781,6 +2782,50 @@ function buildEvidenceVerdictPrompt(caseData, filePaths, engine, textEvidence) {
   ] : []).join('\n');
 }
 
+// ── Build prompt: etiquetar la evidencia de un caso (M5, fase 2) ───────────────
+// Solo DESCRIBE y ASOCIA: no da veredicto. images = [{n, path}] en el orden de la evidencia; el texto
+// vecino de los Word (leyendas) se pasa como pista, pero lo que cuenta es lo que se ve en cada captura.
+function buildEvidenceLabelPrompt(caseData, images, textEvidence) {
+  caseData = caseData || {};
+  textEvidence = textEvidence || [];
+  var steps = caseData.steps || [];
+  var pasosText = steps.length
+    ? steps.map(function(s, i){ return (i + 1) + '. ' + s.paso + ' -- Resultado esperado: ' + s.resultado; }).join('\n')
+    : '(sin pasos definidos)';
+  var imageRefs = images.map(function(im){ return 'IMAGEN ' + im.n + ': ' + im.path; }).join('\n');
+  var textBlock = textEvidence.length
+    ? '\nTEXTO DE LOS DOCUMENTOS (pista: "[IMAGEN N]" marca la posicion de cada captura; el texto cercano puede ser su leyenda, antes o despues):\n' +
+      textEvidence.map(function(t){ return '--- ' + t.filename + ' ---\n' + t.text; }).join('\n\n') + '\n'
+    : '';
+  return [
+    'Eres un QA Tester senior organizando la evidencia de un caso de prueba. Tu trabajo es SOLO etiquetar: describir cada captura y',
+    'decir a que pasos del caso corresponde. NO des veredicto de PASS/FAIL ni juzgues si el sistema funciono.',
+    '',
+    'CASO DE PRUEBA:',
+    'Objetivo: ' + (caseData.objetivo || '-'),
+    'Pasos y resultado esperado (numerados desde 1):',
+    pasosText,
+    '',
+    'CAPTURAS (' + images.length + '), en el orden en que el QA las entrego. Lee TODAS con tu herramienta de lectura de archivos, en paralelo y sobre estas rutas exactas, antes de responder:',
+    imageRefs,
+    textBlock,
+    'INSTRUCCIONES:',
+    '1. Para CADA captura (todas, sin omitir ninguna) indica: "n" (su numero), "pasos" (numeros de los pasos que respalda; puede ser',
+    '   uno, varios o ninguno), "rol" y "leyenda".',
+    '2. Una captura puede respaldar varios pasos (p. ej. una pantalla que muestra el resultado de los pasos 1 y 2) y un paso puede',
+    '   tener varias capturas. No fuerces una captura a un paso si no encaja: deja "pasos" vacio.',
+    '3. "rol": "prueba" si muestra el resultado esperado del paso; "preparacion" si muestra el camino o la configuracion para llegar',
+    '   a el; "contexto" si solo da informacion de apoyo o no se relaciona con ningun paso.',
+    '4. "leyenda": una frase corta y concreta de lo que SE VE en la captura (pantalla, dato, mensaje o estado visibles). Usa lo que',
+    '   ves, no lo que el texto del documento afirma; si el texto cercano contradice la captura, describe la captura.',
+    '5. "contexto" (nivel raiz): UNA linea que situe la evidencia (que flujo o pantalla se prueba y en que ambiente se ve, si se',
+    '   distingue). Sin nombres de clientes ni datos que no se vean en las capturas.',
+    '6. ' + ORTOGRAFIA_DOC_CLIENTE,
+    '7. Responde UNICAMENTE con un JSON valido, sin texto antes ni despues y sin bloques de codigo, con esta forma exacta:',
+    '{"contexto":"...","imagenes":[{"n":1,"pasos":[1,2],"rol":"prueba","leyenda":"..."}]}',
+  ].join('\n');
+}
+
 // ── Build prompt: Certificacion de Calidad QA (M7c, cierre) ──────────────────
 // Estructura del ejemplo real Nalsani/Totto. Se basa en resultados REALES de
 // ejecucion (S.cases) y defectos (S.bugs) que manda el frontend -- nunca inventa cifras.
@@ -4359,6 +4404,97 @@ app.get('/api/evidence-backup/:uid', function(req, res) {
   return res.send(fs.readFileSync(bin));
 });
 
+// Lee los archivos subidos de evidencia: los DOCX se extraen a texto + imagenes numeradas, los .txt a texto y
+// las imagenes/PDF sueltos se copian a evidenceDir. Con opts.numberAll TODAS las imagenes (sueltas y de Word)
+// se numeran en orden (lo que necesita el etiquetado); sin ella solo se numeran las de Word (veredicto).
+async function ingestEvidenceFiles(files, evidenceDir, cleanupPaths, opts) {
+  opts = opts || {};
+  var visionPaths = [], loosePaths = [], textEvidence = [], allImages = [];
+  var docxImageCount = 0, imgCount = 0;
+  for (var i = 0; i < files.length; i++) {
+    var f = files[i];
+    f.originalname = fixMojibake(f.originalname);
+    var ext = path.extname(f.originalname).toLowerCase();
+    if (ext === '.docx') {
+      var docxPath = f.path + ext;
+      fs.renameSync(f.path, docxPath);
+      cleanupPaths.push(docxPath);
+      var offset = opts.numberAll ? imgCount : docxImageCount;
+      var extracted = await extractDocx(docxPath, { imageMarkers: true, markerOffset: offset, imgDir: evidenceDir });
+      var docxImages = extracted.imagePaths.map(function(p, k){ return { n: offset + k + 1, path: p }; });
+      docxImageCount += docxImages.length;
+      imgCount += docxImages.length;
+      if (!docxImages.length && !String(extracted.text || '').replace(/\[IMAGEN \d+\]/g, '').trim()) {
+        throw Object.assign(new Error('No se pudo leer ninguna imagen ni texto de "' + f.originalname + '"' +
+          (extracted.unsupportedImages ? ': trae ' + extracted.unsupportedImages + ' imagen(es) en un formato que la IA no lee (EMF, WMF o SVG). Pega las capturas de nuevo como PNG o JPG.' : '. Revisa que el Word tenga capturas o texto y vuelve a subirlo.')), { userError: true });
+      }
+      if (docxImageCount > MAX_DOCX_IMAGES) {
+        // Aviso explicito, sin recortar en silencio: la IA debe ver TODAS las capturas o ninguna.
+        throw Object.assign(new Error('La evidencia en Word trae ' + docxImageCount + ' imagenes y el maximo por caso es ' + MAX_DOCX_IMAGES + '. Divide la evidencia en menos capturas por caso o sube un Word mas corto.'), { userError: true });
+      }
+      textEvidence.push({ filename: f.originalname, text: extracted.text, images: docxImages });
+      docxImages.forEach(function(im){ visionPaths.push(im.path); allImages.push(im); });
+    } else if (ext === '.doc') {
+      throw new Error('"'+f.originalname+'": el formato .doc no es soportado, usa .docx.');
+    } else if (ext === '.txt') {
+      cleanupPaths.push(f.path);
+      textEvidence.push({ filename: f.originalname, text: fs.readFileSync(f.path, 'utf-8') });
+    } else {
+      var refPath = path.join(evidenceDir, 'evidencia_' + String(i + 1).padStart(2, '0') + (ext || '.png'));
+      fs.renameSync(f.path, refPath);
+      visionPaths.push(refPath);
+      loosePaths.push(refPath);
+      imgCount++;
+      allImages.push({ n: imgCount, path: refPath });
+    }
+  }
+  return { visionPaths: visionPaths, loosePaths: loosePaths, textEvidence: textEvidence, allImages: allImages };
+}
+
+// Etiquetar evidencia (paso 1 de 2): la IA con vision describe cada captura y la asocia a los pasos del caso.
+// No da veredicto; el QA revisa lo etiquetado y despues "Verificar con IA" juzga sobre eso.
+app.post('/api/label-evidence', evidenceUpload, async function(req, res) {
+  if (!req.files || !req.files.length) return res.status(400).json({ error: 'No se recibio ninguna evidencia.' });
+  var engine = (req.body.engine === 'gemini' || req.body.engine === 'claude') ? req.body.engine : ENGINE_DEFAULT;
+  var engineLabel = engine === 'claude' ? 'Claude CLI' : 'Gemini (Antigravity CLI)';
+  var reqId = req.body.reqId || '';
+  var steps = [];
+  try { steps = JSON.parse(req.body.steps || '[]'); } catch (e) {}
+  var childProc = null;
+  req.on('close', function(){ if (!res.headersSent && childProc) { try { childProc.kill(); } catch(e){} } });
+  var cleanupPaths = [];
+  var evidenceDir = fs.mkdtempSync(path.join(os.tmpdir(), 'evlabel-'));
+  function cleanup() {
+    cleanupPaths.forEach(function(p){ fs.unlink(p, function(){}); });
+    fs.rm(evidenceDir, { recursive: true, force: true }, function(){});
+  }
+  try {
+    emitProgress(reqId, 10, 'Leyendo la evidencia...');
+    var ing = await ingestEvidenceFiles(req.files, evidenceDir, cleanupPaths, { numberAll: true });
+    if (!ing.allImages.length) throw Object.assign(new Error('No hay imagenes que etiquetar: sube capturas (PNG/JPG) o un Word con capturas.'), { userError: true });
+    if (ing.allImages.length > MAX_DOCX_IMAGES) {
+      throw Object.assign(new Error('La evidencia trae ' + ing.allImages.length + ' imagenes y el maximo por caso es ' + MAX_DOCX_IMAGES + '. Divide la evidencia en menos capturas por caso.'), { userError: true });
+    }
+    var prompt = buildEvidenceLabelPrompt({ objetivo: req.body.objetivo || '', steps: steps }, ing.allImages, ing.textEvidence);
+    emitProgress(reqId, 30, 'Enviando a ' + engineLabel + '...');
+    var text = await callAI(prompt, {
+      engine: engine, imagePaths: ing.visionPaths, model: 'sonnet', effort: 'medium',
+      onProcess: function(p){ childProc = p; },
+    });
+    var parsed = evidenceModel.parseLabels(text, steps.length, ing.allImages.length);
+    cleanup();
+    emitProgress(reqId, 98, 'Procesando respuesta...');
+    emitDone(reqId);
+    return res.json({ contexto: parsed.contexto, items: parsed.items, omitidas: parsed.omitidas, engine: engine });
+  } catch (err) {
+    cleanup();
+    emitDone(reqId);
+    console.error('[/api/label-evidence]', err.message);
+    if (err.userError && !res.headersSent) return res.status(400).json({ error: err.message });
+    if (!res.headersSent) return res.status(502).json({ error: engineLabel + ': ' + err.message });
+  }
+});
+
 app.post('/api/verify-evidence', evidenceUpload, async function(req, res) {
   if (!req.files || !req.files.length) return res.status(400).json({ error: 'No se recibio ninguna evidencia.' });
   var engine = (req.body.engine === 'gemini' || req.body.engine === 'claude') ? req.body.engine : ENGINE_DEFAULT;
@@ -4377,52 +4513,17 @@ app.post('/api/verify-evidence', evidenceUpload, async function(req, res) {
     if (!res.headersSent && childProc) { try { childProc.kill(); } catch(e){} }
   });
 
-  var visionPaths = []; // imagenes + PDF + imagenes de los DOCX -- se referencian como archivo (vision nativa / Read tool)
-  var loosePaths = [];  // solo las evidencias sueltas (imagen/PDF); las de DOCX van numeradas en textEvidence[].images
-  var textEvidence = []; // [{filename, text, images?}] -- DOCX/TXT, extraidos a texto real
   var cleanupPaths = [];
   // Los motores solo habilitan UNA carpeta para leer archivos (--add-dir = dirname del primero),
   // asi que todo lo visual del caso (sueltas + imagenes de los DOCX) se junta en una carpeta propia.
   var evidenceDir = fs.mkdtempSync(path.join(os.tmpdir(), 'evidence-'));
-  var docxImageCount = 0;
   function cleanupEvidence() {
     cleanupPaths.forEach(function(p){ fs.unlink(p, function(){}); });
     fs.rm(evidenceDir, { recursive: true, force: true }, function(){});
   }
   try {
-    for (var i = 0; i < req.files.length; i++) {
-      var f = req.files[i];
-      f.originalname = fixMojibake(f.originalname);
-      var ext = path.extname(f.originalname).toLowerCase();
-      if (ext === '.docx') {
-        var docxPath = f.path + ext;
-        fs.renameSync(f.path, docxPath);
-        cleanupPaths.push(docxPath);
-        var extracted = await extractDocx(docxPath, { imageMarkers: true, markerOffset: docxImageCount, imgDir: evidenceDir });
-        var docxImages = extracted.imagePaths.map(function(p, k){ return { n: docxImageCount + k + 1, path: p }; });
-        docxImageCount += docxImages.length;
-        if (!docxImages.length && !String(extracted.text || '').replace(/\[IMAGEN \d+\]/g, '').trim()) {
-          throw Object.assign(new Error('No se pudo leer ninguna imagen ni texto de "' + f.originalname + '"' +
-            (extracted.unsupportedImages ? ': trae ' + extracted.unsupportedImages + ' imagen(es) en un formato que la IA no lee (EMF, WMF o SVG). Pega las capturas de nuevo como PNG o JPG.' : '. Revisa que el Word tenga capturas o texto y vuelve a subirlo.')), { userError: true });
-        }
-        if (docxImageCount > MAX_DOCX_IMAGES) {
-          // Aviso explicito, sin recortar en silencio: la IA debe ver TODAS las capturas o ninguna.
-          throw Object.assign(new Error('La evidencia en Word trae ' + docxImageCount + ' imagenes y el maximo por caso es ' + MAX_DOCX_IMAGES + '. Divide la evidencia en menos capturas por caso o sube un Word mas corto.'), { userError: true });
-        }
-        textEvidence.push({ filename: f.originalname, text: extracted.text, images: docxImages });
-        docxImages.forEach(function(im){ visionPaths.push(im.path); });
-      } else if (ext === '.doc') {
-        throw new Error('"'+f.originalname+'": el formato .doc no es soportado, usa .docx.');
-      } else if (ext === '.txt') {
-        cleanupPaths.push(f.path);
-        textEvidence.push({ filename: f.originalname, text: fs.readFileSync(f.path, 'utf-8') });
-      } else {
-        var refPath = path.join(evidenceDir, 'evidencia_' + String(i + 1).padStart(2, '0') + (ext || '.png'));
-        fs.renameSync(f.path, refPath);
-        visionPaths.push(refPath);
-        loosePaths.push(refPath);
-      }
-    }
+    var ing = await ingestEvidenceFiles(req.files, evidenceDir, cleanupPaths);
+    var visionPaths = ing.visionPaths, loosePaths = ing.loosePaths, textEvidence = ing.textEvidence;
     var prompt = buildEvidenceVerdictPrompt(caseData, loosePaths, engine, textEvidence);
     emitProgress(reqId, 30, 'Enviando a '+engineLabel+'...');
     var stageIdx = 0;
@@ -4612,4 +4713,4 @@ app.listen(PORT, function() {
 });
 }
 
-module.exports = { extractDocx, docxOrderedContent, buildEvidenceVerdictPrompt, MAX_DOCX_IMAGES };
+module.exports = { extractDocx, docxOrderedContent, buildEvidenceVerdictPrompt, buildEvidenceLabelPrompt, MAX_DOCX_IMAGES };
