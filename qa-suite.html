@@ -4188,6 +4188,141 @@ function appendEvidenceData(c, newFiles) {
   });
 }
 
+// ── Etiquetar evidencia (M5, fase 2) ────────────────────────────────────────
+// Paso 1 de 2: la IA con vision describe cada captura y la asocia a los pasos; el QA lo revisa aqui.
+// Estado por caso: c.evidenceLabels = { contexto, items:[{n, pasos:[], rol, leyenda, thumb}], omitidas:[], filesKey, at }.
+// El orden del arreglo ES el orden de presentacion; "n" es el numero original de la imagen (no cambia al reordenar).
+var EV_ROLES = [['prueba','Prueba'],['preparacion','Preparación'],['contexto','Contexto']];
+var _labelAbortController = null;
+function stopLabelEvidence() { if (_labelAbortController) _labelAbortController.abort(); }
+async function labelEvidence(i) {
+  var c = S.cases[i];
+  if (!(c.evidenceNames && c.evidenceNames.length)) { toast('Sube al menos una evidencia primero.','err'); return; }
+  if (c.evidenceLabels && !confirm('Este caso ya tiene etiquetas. ¿Volver a etiquetar con la IA y reemplazarlas (se pierden tus ediciones)?')) return;
+  var btn = document.getElementById('btn-label-'+i);
+  if (btn) { btn.disabled = true; btn.innerHTML = '<span class="spin"></span>'; }
+  var faltan = await ensureEvidenceFiles(c);
+  if (faltan.length) {
+    toast('No se pudo recuperar el original de: '+faltan.join(', ')+'. Quitalo y vuelve a subirlo.','err');
+    renderM4();
+    return;
+  }
+  var stopBtn = document.getElementById('btn-stop-label');
+  if (stopBtn) stopBtn.style.display = '';
+  sideConsoleStart('m4', 'Etiquetando evidencia con '+(_engine==='claude'?'Claude':'Gemini (Antigravity)'));
+  var evtSrc = procConsoleSSE('sc-m4');
+  var t0 = Date.now();
+  var ok = false;
+  _labelAbortController = new AbortController();
+  try {
+    var fd = new FormData();
+    c._evidenceFiles.forEach(function(f){ fd.append('evidence', f, f.name); });
+    fd.append('objetivo', c.objetivo || '');
+    fd.append('steps', JSON.stringify((c.steps||[]).map(function(s){ return {paso:s.paso, resultado:s.resultado}; })));
+    fd.append('engine', _engine);
+    fd.append('reqId', evtSrc.reqId);
+    var r = await fetch(API+'/api/label-evidence', { method:'POST', body: fd, signal: _labelAbortController.signal });
+    var d = await r.json().catch(function(){ return {}; });
+    if (!r.ok) throw new Error(d.error || 'Error etiquetando la evidencia (HTTP '+r.status+')');
+    addAiTime((Date.now()-t0)/1000);
+    var thumbs = {};
+    (d.thumbs || []).forEach(function(t){ thumbs[t.n] = t.dataUrl; });
+    c.evidenceLabels = {
+      contexto: d.contexto || '',
+      items: (d.items || []).map(function(it){ return { n: it.n, pasos: it.pasos || [], rol: it.rol, leyenda: it.leyenda || '', thumb: thumbs[it.n] || '' }; }),
+      omitidas: d.omitidas || [],
+      filesKey: c.evidenceNames.join('|'),
+      at: Date.now()
+    };
+    schedulePersist();
+    toast('Evidencia etiquetada. Revisa las etiquetas antes de verificar.', 'ok');
+    ok = true;
+  } catch(e) {
+    if (e.name === 'AbortError') toast('Etiquetado detenido.', 'ok');
+    else toast(e.message,'err');
+  } finally {
+    _labelAbortController = null;
+    var stopBtn2 = document.getElementById('btn-stop-label');
+    if (stopBtn2) stopBtn2.style.display = 'none';
+    procConsoleStop('sc-m4', ok);
+    evtSrc.close();
+    renderM4();
+  }
+}
+function _evLabels(i) { return S.cases[i] && S.cases[i].evidenceLabels; }
+function setLabelContexto(i, v) { var L = _evLabels(i); if (L) { L.contexto = v; schedulePersist(); } }
+function setLabelLeyenda(i, k, v) { var L = _evLabels(i); if (L && L.items[k]) { L.items[k].leyenda = v; schedulePersist(); } }
+function setLabelRol(i, k, v) { var L = _evLabels(i); if (L && L.items[k]) { L.items[k].rol = v; schedulePersist(); renderM4(); } }
+function toggleLabelPaso(i, k, p) {
+  var L = _evLabels(i); if (!L || !L.items[k]) return;
+  var ps = L.items[k].pasos, at = ps.indexOf(p);
+  if (at >= 0) ps.splice(at, 1); else { ps.push(p); ps.sort(function(a,b){ return a-b; }); }
+  schedulePersist(); renderM4();
+}
+function moveLabel(i, k, dir) {
+  var L = _evLabels(i); if (!L) return;
+  var j = k + dir;
+  if (j < 0 || j >= L.items.length) return;
+  var t = L.items[k]; L.items[k] = L.items[j]; L.items[j] = t;
+  schedulePersist(); renderM4();
+}
+function clearLabels(i) {
+  if (!confirm('¿Descartar las etiquetas de este caso? La evidencia subida no se toca.')) return;
+  delete S.cases[i].evidenceLabels;
+  schedulePersist(); renderM4();
+}
+function evidenceLabelsHtml(cs, i) {
+  var L = cs.evidenceLabels;
+  if (!L) return '';
+  var nSteps = (cs.steps || []).length;
+  var stale = (cs.evidenceNames || []).join('|') !== L.filesKey;
+  // Pasos sin ninguna captura de rol "prueba": sin ellas el veredicto no tiene en que apoyarse.
+  var conPrueba = {};
+  L.items.forEach(function(it){ if (it.rol === 'prueba') it.pasos.forEach(function(p){ conPrueba[p] = true; }); });
+  var sinPrueba = [];
+  for (var p = 1; p <= nSteps; p++) if (!conPrueba[p]) sinPrueba.push(p);
+  var sinPaso = L.items.filter(function(it){ return !it.pasos.length; }).map(function(it){ return it.n; });
+  var avisos = [];
+  if (stale) avisos.push('La evidencia cambió después de etiquetar: vuelve a etiquetar para que las etiquetas coincidan.');
+  if (L.omitidas && L.omitidas.length) avisos.push('La IA no etiquetó la(s) imagen(es) '+L.omitidas.join(', ')+': complétalas a mano.');
+  if (sinPrueba.length) avisos.push('Sin captura de prueba en el/los paso(s): '+sinPrueba.join(', ')+'.');
+  if (sinPaso.length) avisos.push('Imagen(es) sin paso asignado: '+sinPaso.join(', ')+' (quedan como contexto en el Word).');
+  var rows = L.items.map(function(it, k){
+    var chips = '';
+    for (var s = 1; s <= nSteps; s++) {
+      var on = it.pasos.indexOf(s) >= 0;
+      chips += '<button type="button" class="btn btn-ghost" style="padding:1px 7px;font-size:11px;margin:0 3px 3px 0;'+(on?'background:var(--teal);color:#fff;border-color:var(--teal)':'')+'" onclick="toggleLabelPaso('+i+','+k+','+s+')" title="Paso '+s+': '+esc((cs.steps[s-1]||{}).paso||'')+'">'+s+'</button>';
+    }
+    return '<div style="display:flex;gap:10px;align-items:flex-start;padding:8px 0;border-top:1px solid var(--border)">' +
+      '<div style="width:92px;flex-shrink:0;text-align:center">' +
+        (it.thumb ? '<a href="'+it.thumb+'" target="_blank" rel="noopener" title="Ver a tamaño original"><img src="'+it.thumb+'" style="max-width:92px;max-height:70px;border:1px solid var(--border);border-radius:4px"></a>' : '<div style="font-size:10px;color:var(--text3)">sin vista previa</div>') +
+        '<div style="font-size:11px;font-weight:600;margin-top:2px">Imagen '+it.n+'</div>' +
+      '</div>' +
+      '<div style="flex:1;min-width:0">' +
+        '<div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin-bottom:4px">' +
+          '<span style="font-size:11px;color:var(--text3)">Pasos:</span><span>'+chips+'</span>' +
+          '<select class="m2-select" style="min-width:120px" onchange="setLabelRol('+i+','+k+',this.value)">' +
+            EV_ROLES.map(function(r){ return '<option value="'+r[0]+'" '+(it.rol===r[0]?'selected':'')+'>'+r[1]+'</option>'; }).join('') +
+          '</select>' +
+        '</div>' +
+        '<input type="text" class="m2-select" style="width:100%" value="'+esc(it.leyenda)+'" placeholder="Leyenda: qué se ve en la captura" oninput="setLabelLeyenda('+i+','+k+',this.value)">' +
+      '</div>' +
+      '<div style="display:flex;flex-direction:column;gap:2px">' +
+        '<button type="button" class="btn btn-ghost" style="padding:0 7px" '+(k===0?'disabled':'')+' onclick="moveLabel('+i+','+k+',-1)" title="Subir">&#9650;</button>' +
+        '<button type="button" class="btn btn-ghost" style="padding:0 7px" '+(k===L.items.length-1?'disabled':'')+' onclick="moveLabel('+i+','+k+',1)" title="Bajar">&#9660;</button>' +
+      '</div>' +
+    '</div>';
+  }).join('');
+  return '<div style="margin-top:12px;border:1px solid var(--border);border-radius:8px;padding:10px 12px">' +
+    '<div style="display:flex;justify-content:space-between;align-items:center;gap:8px"><b>Etiquetas de la evidencia</b>' +
+      '<button class="btn btn-ghost" style="font-size:11px" onclick="clearLabels('+i+')">Descartar etiquetas</button></div>' +
+    '<div style="font-size:11px;color:var(--text3);margin:2px 0 8px">Revisa y corrige lo que propuso la IA. "Verificar con IA" y el Word usarán estas etiquetas.</div>' +
+    '<input type="text" class="m2-select" style="width:100%;margin-bottom:6px" value="'+esc(L.contexto)+'" placeholder="Línea de contexto de la evidencia" oninput="setLabelContexto('+i+',this.value)">' +
+    (avisos.length ? '<div style="font-size:11.5px;color:var(--orange);margin:4px 0">'+avisos.map(esc).join('<br>')+'</div>' : '') +
+    rows +
+  '</div>';
+}
+
 var _evidenceAbortController = null;
 function stopVerifyEvidence() {
   if (_evidenceAbortController) _evidenceAbortController.abort();
@@ -4445,15 +4580,19 @@ function renderM4() {
       '</div>' +
       (evidenceList ? '<div style="display:flex;flex-wrap:wrap;gap:6px;margin-top:10px">'+evidenceList+'</div>' : '') +
       evidenceArchiveHtml(cs) +
+      evidenceLabelsHtml(cs, _exSelectedIdx) +
       // Re-ejecutar caso vive al lado de Verificar con IA (antes en una tarjeta
       // "Gestionar caso" aparte) -- son las dos acciones que el QA hace en el mismo
       // momento de ejecucion, con una leyenda corta debajo de cada una para que no
       // haga falta adivinar que hace cada boton.
       '<div style="display:flex;gap:14px;flex-wrap:wrap;margin-top:10px">' +
+        '<div><button class="btn btn-ghost" id="btn-label-'+_exSelectedIdx+'" onclick="labelEvidence('+_exSelectedIdx+')" '+((cs.evidenceNames&&cs.evidenceNames.length)?'':'disabled')+'>Etiquetar evidencia</button>' +
+          '<div style="font-size:10px;color:var(--text3);margin-top:4px;max-width:200px">La IA describe cada captura y la asocia a los pasos. Tú revisas antes de verificar.</div></div>' +
         '<div><button class="btn btn-primary" id="btn-verify-'+_exSelectedIdx+'" onclick="verifyEvidence('+_exSelectedIdx+')" '+((cs.evidenceNames&&cs.evidenceNames.length)?'':'disabled')+'>Verificar con IA</button>' +
           '<div style="font-size:10px;color:var(--text3);margin-top:4px;max-width:200px">Le pide a la IA que confirme el resultado comparando la evidencia subida contra el paso a paso.</div></div>' +
         '<div><button class="btn btn-ghost" onclick="reExecuteCase('+_exSelectedIdx+')">&#8635; Re-ejecutar caso</button>' +
           '<div style="font-size:10px;color:var(--text3);margin-top:4px;max-width:200px">Deja el caso en Sin ejecutar para volver a intentarlo. La evidencia anterior queda guardada y se puede descargar.</div></div>' +
+        '<button class="btn btn-ghost" id="btn-stop-label" style="display:none;align-self:flex-start" onclick="stopLabelEvidence()">&#9632; Detener etiquetado</button>' +
         '<button class="btn btn-ghost" id="btn-stop-verify" style="display:none;align-self:flex-start" onclick="stopVerifyEvidence()">&#9632; Detener</button>' +
       '</div>' +
       // Blocked/Retired: unicos dos estados que el QA manual puede setear a mano

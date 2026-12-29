@@ -4482,10 +4482,16 @@ app.post('/api/label-evidence', evidenceUpload, async function(req, res) {
       onProcess: function(p){ childProc = p; },
     });
     var parsed = evidenceModel.parseLabels(text, steps.length, ing.allImages.length);
+    // Vista previa de cada captura para la pantalla de revision (los PDF sueltos no tienen).
+    var MIME = { '.png': 'image/png', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.gif': 'image/gif', '.webp': 'image/webp' };
+    var thumbs = ing.allImages.map(function(im){
+      var m = MIME[path.extname(im.path).toLowerCase()];
+      return m ? { n: im.n, dataUrl: 'data:' + m + ';base64,' + fs.readFileSync(im.path).toString('base64') } : null;
+    }).filter(Boolean);
     cleanup();
     emitProgress(reqId, 98, 'Procesando respuesta...');
     emitDone(reqId);
-    return res.json({ contexto: parsed.contexto, items: parsed.items, omitidas: parsed.omitidas, engine: engine });
+    return res.json({ contexto: parsed.contexto, items: parsed.items, omitidas: parsed.omitidas, thumbs: thumbs, engine: engine });
   } catch (err) {
     cleanup();
     emitDone(reqId);
