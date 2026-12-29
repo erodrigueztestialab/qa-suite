@@ -200,6 +200,33 @@ function validateCases(opts) {
       if (badAll.length) add('V9', 'error', [c.id], c.id + ' referencia ' + badAll.join(', ') + ', que no existe(n).');
       if (!c.hasSrc && inv.items.length) add('V9', 'advertencia', [c.id], c.id + ' no tiene marca de trazabilidad [src].');
     }
+
+    // V13: el Requisito solo lleva IDs de CA/RN/ESC; el codigo de un pendiente (DEP-XX) va en la condicion.
+    var reqCodes = uniq(String(c.requisito || '').replace(ID_RE, ' ').match(CODE_RE) || []);
+    if (reqCodes.length) add('V13', 'advertencia', [c.id], c.id + ': el Requisito cita ' + reqCodes.join(', ') +
+      '; ahi van solo CA_N, RN_N y ESC_N (el codigo del pendiente va en la condicion).');
+
+    // V15: la condicion ("Condicionado a ...") va una sola vez por caso, en el Caso o en el Objetivo.
+    if (CONDITIONED_RE.test(norm(c.caso)) && CONDITIONED_RE.test(norm(c.objetivo))) {
+      add('V15', 'advertencia', [c.id], c.id + ': repite "Condicionado a" en el titulo y en el Objetivo; va una sola vez.');
+    }
+
+    // V16: un caso que solo revisa un manual, una guia o documentacion no prueba comportamiento del sistema.
+    var DOC_REVIEW_RE = /\b(revisa|revisar|consulta|consultar|lee|leer|abre|abrir)\s+(en\s+)?(el|la|los|las)\s+(manual|manuales|guia|guias|documentacion|especificacion|estandar)\b/;
+    if (c.steps.length && c.steps.every(function(s){ return DOC_REVIEW_RE.test(norm(s.paso)); })) {
+      add('V16', 'advertencia', [c.id], c.id + ': todos sus pasos revisan un manual o documento; un caso verifica comportamiento del sistema.');
+    }
+  });
+
+  // V14: dos casos con el mismo titulo (Caso).
+  var byTitle = {};
+  cases.forEach(function(c){
+    var k = norm(c.caso).replace(/\s+/g, ' ').trim();
+    if (!k) return;
+    (byTitle[k] = byTitle[k] || []).push(c.id);
+  });
+  Object.keys(byTitle).forEach(function(k){
+    if (byTitle[k].length > 1) add('V14', 'advertencia', byTitle[k], byTitle[k].join(', ') + ' tienen el mismo titulo; si son variantes, el titulo debe decir en que se diferencian.');
   });
 
   // V5: nombres propios del glosario y genericos prohibidos.
