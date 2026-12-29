@@ -57,3 +57,26 @@ function groupByStep(items) {
 }
 
 module.exports = { ROLES: ROLES, normalizeItems: normalizeItems, coverage: coverage, groupByStep: groupByStep };
+
+// Lee la respuesta de la IA al etiquetar: un JSON {contexto, imagenes:[{n,pasos,rol,leyenda}]}, con o sin
+// texto/``` alrededor. Devuelve SIEMPRE una entrada por cada imagen 1..numImages (las que la IA omitio quedan
+// sin paso, rol 'contexto' y leyenda vacia, y se listan en `omitidas` para avisar al QA). Las imagenes fuera
+// de rango se descartan. Lanza Error si no hay JSON legible.
+function parseLabels(raw, numSteps, numImages) {
+  var s = String(raw || '');
+  var a = s.indexOf('{'), b = s.lastIndexOf('}');
+  if (a < 0 || b <= a) throw new Error('La IA no devolvio un JSON de etiquetas.');
+  var obj;
+  try { obj = JSON.parse(s.slice(a, b + 1)); } catch (e) { throw new Error('El JSON de etiquetas de la IA no es valido.'); }
+  var items = normalizeItems(obj.imagenes, numSteps).filter(function(it) { return it.n <= numImages; });
+  var byN = {};
+  items.forEach(function(it) { byN[it.n] = it; });
+  var omitidas = [], full = [];
+  for (var n = 1; n <= numImages; n++) {
+    if (byN[n]) full.push(byN[n]);
+    else { omitidas.push(n); full.push({ n: n, pasos: [], rol: 'contexto', leyenda: '' }); }
+  }
+  return { contexto: String(obj.contexto || '').trim(), items: full, omitidas: omitidas };
+}
+
+module.exports.parseLabels = parseLabels;

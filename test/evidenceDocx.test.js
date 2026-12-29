@@ -201,3 +201,74 @@ test('docxOrderedContent: tablas por fila y sin marcadores cuando no se piden', 
     assert.strictEqual(r.imagePaths.length, 0);
   } finally { fs.rmSync(dir, { recursive: true, force: true }); }
 });
+
+test('buildEvidenceLabelPrompt lista las capturas numeradas, pide solo etiquetar (sin veredicto) y JSON', function() {
+  var p = proxy.buildEvidenceLabelPrompt(
+    { objetivo: 'Validar el login', steps: [{ paso: 'Abrir login', resultado: 'Se ve el formulario' }, { paso: 'Marcar el check', resultado: 'Queda marcado' }] },
+    [{ n: 1, path: '/tmp/a.png' }, { n: 2, path: '/tmp/b.png' }],
+    [{ filename: 'caso.docx', text: 'Paso 1 [IMAGEN 1] Paso 2 [IMAGEN 2]' }]
+  );
+  assert.ok(p.indexOf('IMAGEN 1: /tmp/a.png') >= 0 && p.indexOf('IMAGEN 2: /tmp/b.png') >= 0);
+  assert.ok(p.indexOf('1. Abrir login -- Resultado esperado: Se ve el formulario') >= 0);
+  assert.ok(p.indexOf('NO des veredicto') >= 0);
+  assert.ok(p.indexOf('"imagenes"') >= 0 && p.indexOf('[IMAGEN 1]') >= 0);
+  assert.ok(p.indexOf('PASS o FAIL') < 0, 'no debe pedir veredicto');
+});
+
+test('buildEvidenceVerdictPrompt con etiquetas numera todas las capturas, incluye el bloque de etiquetas y exige captura de prueba', function() {
+  var labeled = {
+    images: [{ n: 2, path: '/tmp/b.png' }, { n: 1, path: '/tmp/a.png' }],
+    labels: { contexto: 'Flujo de ejemplo', items: [{ n: 2, pasos: [2], rol: 'prueba', leyenda: 'Mensaje' }, { n: 1, pasos: [1], rol: 'preparacion', leyenda: 'Formulario' }] },
+  };
+  var p = proxy.buildEvidenceVerdictPrompt({ objetivo: 'x', steps: [{ paso: 'a', resultado: 'b' }, { paso: 'c', resultado: 'd' }] }, [], 'claude', [], labeled);
+  assert.ok(p.indexOf('ETIQUETAS DE LA EVIDENCIA') >= 0);
+  assert.ok(p.indexOf('IMAGEN 1 | pasos: 1 | rol: preparacion | leyenda: Formulario') >= 0);
+  assert.ok(p.indexOf('IMAGEN 1: /tmp/a.png') < p.indexOf('IMAGEN 2: /tmp/b.png'), 'las rutas van ordenadas por numero');
+  assert.ok(p.indexOf('rol "prueba"') >= 0 && p.indexOf('2.2 Marca FAIL') >= 0);
+  // sin etiquetas el prompt no cambia: no aparece el bloque
+  var q = proxy.buildEvidenceVerdictPrompt({ objetivo: 'x', steps: [] }, ['/tmp/a.png'], 'claude', []);
+  assert.ok(q.indexOf('ETIQUETAS DE LA EVIDENCIA') < 0 && q.indexOf('2.3 Usa las ETIQUETAS') < 0);
+});
+
+test('stepsLabelEs: Paso 3 / Pasos 1 y 2 / Pasos 1, 2 y 3 / Evidencia de apoyo', function() {
+  assert.strictEqual(proxy.stepsLabelEs([3]), 'Paso 3');
+  assert.strictEqual(proxy.stepsLabelEs([1, 2]), 'Pasos 1 y 2');
+  assert.strictEqual(proxy.stepsLabelEs([1, 2, 3]), 'Pasos 1, 2 y 3');
+  assert.strictEqual(proxy.stepsLabelEs([]), 'Evidencia de apoyo');
+});
+
+test('buildLabeledEvidenceDocxBuffer arma el Word con bloques por paso, imagenes en el orden del QA y tabla Esperado vs Obtenido', async function() {
+  var JSZip = require('jszip');
+  var steps = [{ paso: 'Abrir', resultado: 'Se ve el formulario' }, { paso: 'Marcar', resultado: 'Queda marcado' }, { paso: 'Enviar', resultado: 'Mensaje Exitoso' }];
+  var items = [
+    { n: 2, pasos: [3], rol: 'prueba', leyenda: 'Leyenda del mensaje', buffer: solidPng(0, 255, 0) },
+    { n: 1, pasos: [1, 2], rol: 'prueba', leyenda: 'Leyenda del formulario', buffer: solidPng(255, 0, 0) },
+    { n: 3, pasos: [], rol: 'contexto', leyenda: 'Apoyo', buffer: solidPng(0, 0, 255) },
+  ];
+  var c = { id: 'CP_9', caso: 'Caso de prueba', objetivo: 'Objetivo del caso', steps: steps, contexto: 'Linea de contexto', items: items,
+    verdict: 'FAIL', stepVerdicts: [true, true, false], stepReasons: ['Se ve', 'Marcado', 'No hay mensaje'], verdictNote: 'Observacion final' };
+  var buf = await proxy.buildLabeledEvidenceDocxBuffer([c], {});
+  var zip = await JSZip.loadAsync(buf);
+  var xml = await zip.file('word/document.xml').async('string');
+  var text = xml.replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ');
+  ['CP_9 -- Caso de prueba', 'Linea de contexto', 'Paso 3', 'Pasos 1 y 2', 'Evidencia de apoyo', 'Esperado vs Obtenido', 'No hay mensaje', 'Fallido', 'Observacion final'].forEach(function(s) {
+    assert.ok(text.indexOf(s) >= 0, 'falta en el Word: ' + s);
+  });
+  // se respeta el orden del QA (el paso 3 va antes que los pasos 1 y 2) y la numeracion "Imagen N de M" es por posicion
+  assert.ok(text.indexOf('Imagen 1 de 3 -- Leyenda del mensaje') >= 0 && text.indexOf('Imagen 2 de 3 -- Leyenda del formulario') >= 0);
+  assert.ok(text.indexOf('Paso 3') < text.indexOf('Pasos 1 y 2'));
+  assert.ok(text.indexOf('(contexto)') >= 0);
+  // 3 capturas en el cuerpo (el logo del encabezado vive en otro archivo)
+  assert.strictEqual((xml.match(/<pic:pic[ >]/g) || []).length, 3);
+});
+
+test('buildLabeledEvidenceDocxBuffer con varios casos arma el consolidado con portada', async function() {
+  var JSZip = require('jszip');
+  var mk = function(id) { return { id: id, caso: 'Caso ' + id, steps: [{ paso: 'a', resultado: 'b' }], items: [{ n: 1, pasos: [1], rol: 'prueba', leyenda: 'x', buffer: solidPng(1, 2, 3) }] }; };
+  var buf = await proxy.buildLabeledEvidenceDocxBuffer([mk('CP_1'), mk('CP_2')], { proyecto: 'Proyecto X', fecha: '2026-12-29' });
+  var xml = await (await JSZip.loadAsync(buf)).file('word/document.xml').async('string');
+  var text = xml.replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ');
+  assert.ok(text.indexOf('Evidencia por caso -- Proyecto X') >= 0 && text.indexOf('Casos incluidos') >= 0);
+  assert.ok(text.indexOf('CP_1 -- Caso CP_1') >= 0 && text.indexOf('CP_2 -- Caso CP_2') >= 0);
+  assert.ok(text.indexOf('Sin verificar') >= 0);
+});
