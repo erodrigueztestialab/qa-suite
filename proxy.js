@@ -2905,6 +2905,46 @@ function buildEvidenceVerdictPrompt(caseData, filePaths, engine, textEvidence, l
   ] : []).join('\n');
 }
 
+// ── Imagenes de evidencia: reducir para la IA y miniaturas (M5, fase 2) ────────
+// Las capturas de pantalla pesan MB; la IA no necesita mas de ~1600 px por lado para leerlas y una llamada con
+// 20 imagenes enormes tarda o falla. Solo se reduce la copia temporal que ve la IA: los originales (y el Word)
+// quedan intactos. `sharp` ya viene instalado con las dependencias; si no estuviera, se omite sin romper nada.
+var EVIDENCE_AI_MAX_PX = 1600;
+var EVIDENCE_THUMB_PX = 480;
+var _sharp; function getSharp() { if (_sharp === undefined) { try { _sharp = require('sharp'); } catch (e) { _sharp = null; } } return _sharp; }
+async function shrinkImagesForAI(paths, maxPx) {
+  var sharp = getSharp(); maxPx = maxPx || EVIDENCE_AI_MAX_PX;
+  var shrunk = 0;
+  if (!sharp) return shrunk;
+  for (var i = 0; i < paths.length; i++) {
+    var p = paths[i], ext = path.extname(p).toLowerCase();
+    if (['.png', '.jpg', '.jpeg', '.webp'].indexOf(ext) < 0) continue;
+    try {
+      var meta = await sharp(p).metadata();
+      if (!meta.width || Math.max(meta.width, meta.height) <= maxPx) continue;
+      var out = await sharp(p).resize({ width: maxPx, height: maxPx, fit: 'inside', withoutEnlargement: true })
+        .toFormat(ext === '.png' ? 'png' : (ext === '.webp' ? 'webp' : 'jpeg'), ext === '.png' ? { compressionLevel: 9 } : { quality: 88 }).toBuffer();
+      fs.writeFileSync(p, out); shrunk++;
+    } catch (e) { console.warn('[shrinkImagesForAI] se deja sin reducir', path.basename(p), e.message); }
+  }
+  return shrunk;
+}
+// Miniatura para la pantalla de revision: JPEG chico (la sesion la guarda), o la original si no hay sharp.
+async function thumbDataUrl(p) {
+  var ext = path.extname(p).toLowerCase();
+  var MIME = { '.png': 'image/png', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.gif': 'image/gif', '.webp': 'image/webp' };
+  if (!MIME[ext]) return null;
+  var sharp = getSharp();
+  if (sharp) {
+    try {
+      var buf = await sharp(p).resize({ width: EVIDENCE_THUMB_PX, height: EVIDENCE_THUMB_PX, fit: 'inside', withoutEnlargement: true })
+        .flatten({ background: '#ffffff' }).jpeg({ quality: 72 }).toBuffer();
+      return 'data:image/jpeg;base64,' + buf.toString('base64');
+    } catch (e) { /* cae a la original */ }
+  }
+  return 'data:' + MIME[ext] + ';base64,' + fs.readFileSync(p).toString('base64');
+}
+
 // ── Build prompt: etiquetar la evidencia de un caso (M5, fase 2) ───────────────
 // Solo DESCRIBE y ASOCIA: no da veredicto. images = [{n, path}] en el orden de la evidencia; el texto
 // vecino de los Word (leyendas) se pasa como pista, pero lo que cuenta es lo que se ve en cada captura.
@@ -2939,13 +2979,21 @@ function buildEvidenceLabelPrompt(caseData, images, textEvidence) {
     '   tener varias capturas. No fuerces una captura a un paso si no encaja: deja "pasos" vacio.',
     '3. "rol": "prueba" si muestra el resultado esperado del paso; "preparacion" si muestra el camino o la configuracion para llegar',
     '   a el; "contexto" si solo da informacion de apoyo o no se relaciona con ningun paso.',
-    '4. "leyenda": una frase corta y concreta de lo que SE VE en la captura (pantalla, dato, mensaje o estado visibles). Usa lo que',
-    '   ves, no lo que el texto del documento afirma; si el texto cercano contradice la captura, describe la captura.',
+    '4. "leyenda": una frase corta y concreta de lo que SE VE en la captura (pantalla, dato, mensaje o estado visibles). Si el documento',
+    '   NO trae leyenda para esa captura, describe lo que ves, no lo que otro texto afirma.',
+    '4.1 Si el texto de un documento YA trae las etiquetas del QA (encabezados como "Paso 3" o "Pasos 1 y 2", una leyenda por captura,',
+    '   una linea de contexto), RESPETALAS: usa los pasos que indica, conserva su leyenda tal cual (solo corrige ortografia evidente) y',
+    '   devuelve "origen":"documento" en esa captura; si trae una linea de contexto propia, usala en "contexto". Solo si la captura la',
+    '   CONTRADICE claramente, NO copies su leyenda: en "leyenda" pon tu descripcion de lo que ves, devuelve "origen":"ia" y escribe en "discrepancia" una frase con lo que dice el',
+    '   documento y lo que realmente se ve. Las capturas sin etiqueta en el documento llevan "origen":"ia".',
+    '4.2 Un encabezado de bloque ("Pasos 1 y 2") aplica a TODAS las capturas de ese bloque: asignales todos esos pasos, sin partirlo. Que',
+    '   una leyenda sea breve o menos detallada que lo que ves NO es una contradiccion: respetala. Hay contradiccion solo cuando la leyenda',
+    '   afirma algo que la captura no muestra o muestra otra cosa (otro estado, otro mensaje, otra pantalla).',
     '5. "contexto" (nivel raiz): UNA linea que situe la evidencia (que flujo o pantalla se prueba y en que ambiente se ve, si se',
     '   distingue). Sin nombres de clientes ni datos que no se vean en las capturas.',
     '6. ' + ORTOGRAFIA_DOC_CLIENTE,
     '7. Responde UNICAMENTE con un JSON valido, sin texto antes ni despues y sin bloques de codigo, con esta forma exacta:',
-    '{"contexto":"...","imagenes":[{"n":1,"pasos":[1,2],"rol":"prueba","leyenda":"..."}]}',
+    '{"contexto":"...","imagenes":[{"n":1,"pasos":[1,2],"rol":"prueba","leyenda":"...","origen":"ia","discrepancia":""}]}',
   ].join('\n');
 }
 
@@ -4653,6 +4701,7 @@ app.post('/api/label-evidence', evidenceUpload, async function(req, res) {
     if (ing.allImages.length > MAX_DOCX_IMAGES) {
       throw Object.assign(new Error('La evidencia trae ' + ing.allImages.length + ' imagenes y el maximo por caso es ' + MAX_DOCX_IMAGES + '. Divide la evidencia en menos capturas por caso.'), { userError: true });
     }
+    await shrinkImagesForAI(ing.allImages.map(function(im){ return im.path; }));
     var prompt = buildEvidenceLabelPrompt({ objetivo: req.body.objetivo || '', steps: steps }, ing.allImages, ing.textEvidence);
     emitProgress(reqId, 30, 'Enviando a ' + engineLabel + '...');
     var text = await callAI(prompt, {
@@ -4661,11 +4710,11 @@ app.post('/api/label-evidence', evidenceUpload, async function(req, res) {
     });
     var parsed = evidenceModel.parseLabels(text, steps.length, ing.allImages.length);
     // Vista previa de cada captura para la pantalla de revision (los PDF sueltos no tienen).
-    var MIME = { '.png': 'image/png', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.gif': 'image/gif', '.webp': 'image/webp' };
-    var thumbs = ing.allImages.map(function(im){
-      var m = MIME[path.extname(im.path).toLowerCase()];
-      return m ? { n: im.n, dataUrl: 'data:' + m + ';base64,' + fs.readFileSync(im.path).toString('base64') } : null;
-    }).filter(Boolean);
+    var thumbs = [];
+    for (var ti = 0; ti < ing.allImages.length; ti++) {
+      var du = await thumbDataUrl(ing.allImages[ti].path);
+      if (du) thumbs.push({ n: ing.allImages[ti].n, dataUrl: du });
+    }
     cleanup();
     emitProgress(reqId, 98, 'Procesando respuesta...');
     emitDone(reqId);
@@ -4711,6 +4760,7 @@ app.post('/api/verify-evidence', evidenceUpload, async function(req, res) {
     if (labels && !Array.isArray(labels.items)) labels = null;
     var ing = await ingestEvidenceFiles(req.files, evidenceDir, cleanupPaths, { numberAll: !!labels });
     var visionPaths = ing.visionPaths, loosePaths = ing.loosePaths, textEvidence = ing.textEvidence;
+    await shrinkImagesForAI(visionPaths);
     var prompt = buildEvidenceVerdictPrompt(caseData, loosePaths, engine, textEvidence, labels ? { images: ing.allImages, labels: labels } : null);
     emitProgress(reqId, 30, 'Enviando a '+engineLabel+'...');
     var stageIdx = 0;
@@ -4900,4 +4950,4 @@ app.listen(PORT, function() {
 });
 }
 
-module.exports = { extractDocx, docxOrderedContent, buildEvidenceVerdictPrompt, buildEvidenceLabelPrompt, buildLabeledEvidenceDocxBuffer, stepsLabelEs, MAX_DOCX_IMAGES };
+module.exports = { extractDocx, docxOrderedContent, buildEvidenceVerdictPrompt, buildEvidenceLabelPrompt, buildLabeledEvidenceDocxBuffer, stepsLabelEs, shrinkImagesForAI, thumbDataUrl, MAX_DOCX_IMAGES };

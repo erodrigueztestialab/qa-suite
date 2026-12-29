@@ -5,6 +5,8 @@
 //   pasos   numeros de los pasos del caso que respalda (1-based); [] si no encaja con ninguno
 //   rol     'prueba' (muestra el resultado esperado), 'preparacion' (el camino para llegar) o 'contexto'
 //   leyenda texto que describe lo que se ve
+//   origen  (opcional) 'documento' si la leyenda/pasos ya venian etiquetados en el Word del QA y se respetaron
+//   discrepancia (opcional) frase cuando la captura contradice lo que dice el documento
 // Generico: no depende de ningun caso, cliente o documento.
 var ROLES = ['prueba', 'preparacion', 'contexto'];
 
@@ -25,7 +27,12 @@ function normalizeItems(items, numSteps) {
     });
     pasos.sort(function(a, b) { return a - b; });
     var rol = ROLES.indexOf(it.rol) >= 0 ? it.rol : (pasos.length ? 'prueba' : 'contexto');
-    return { n: n, pasos: pasos, rol: rol, leyenda: String(it.leyenda || '').trim() };
+    var out = { n: n, pasos: pasos, rol: rol, leyenda: String(it.leyenda || '').trim() };
+    // Opcionales (solo si vienen): la leyenda se respeto del Word del QA, y si la captura la contradice, por que.
+    if (it.origen === 'documento') out.origen = 'documento';
+    var disc = String(it.discrepancia || '').trim();
+    if (disc) out.discrepancia = disc;
+    return out;
   }).filter(Boolean).sort(function(a, b) { return a.n - b.n; });
 }
 

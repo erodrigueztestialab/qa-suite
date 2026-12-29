@@ -58,3 +58,14 @@ test('parseLabels: sin JSON legible lanza error', function() {
   assert.throws(function() { M.parseLabels('no se pudo', 2, 2); }, /JSON/);
   assert.throws(function() { M.parseLabels('{malo', 2, 2); }, /JSON/);
 });
+
+test('normalizeItems conserva origen "documento" y la discrepancia solo cuando vienen; sin ellos el item queda igual que antes', function() {
+  var r = M.normalizeItems([
+    { n: 1, pasos: [1], rol: 'prueba', leyenda: 'a', origen: 'documento' },
+    { n: 2, pasos: [2], rol: 'prueba', leyenda: 'b', origen: 'ia', discrepancia: ' El documento dice X y se ve Y ' },
+    { n: 3, pasos: [], rol: 'contexto', leyenda: 'c' },
+  ], 3);
+  assert.deepStrictEqual(r[0], { n: 1, pasos: [1], rol: 'prueba', leyenda: 'a', origen: 'documento' });
+  assert.deepStrictEqual(r[1], { n: 2, pasos: [2], rol: 'prueba', leyenda: 'b', discrepancia: 'El documento dice X y se ve Y' });
+  assert.deepStrictEqual(r[2], { n: 3, pasos: [], rol: 'contexto', leyenda: 'c' });
+});

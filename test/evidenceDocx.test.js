@@ -272,3 +272,30 @@ test('buildLabeledEvidenceDocxBuffer con varios casos arma el consolidado con po
   assert.ok(text.indexOf('CP_1 -- Caso CP_1') >= 0 && text.indexOf('CP_2 -- Caso CP_2') >= 0);
   assert.ok(text.indexOf('Sin verificar') >= 0);
 });
+
+test('buildEvidenceLabelPrompt pide respetar un Word ya etiquetado y reportar discrepancias', function() {
+  var p = proxy.buildEvidenceLabelPrompt({ objetivo: 'x', steps: [{ paso: 'a', resultado: 'b' }] }, [{ n: 1, path: '/tmp/a.png' }], [{ filename: 'c.docx', text: 'Paso 1 [IMAGEN 1]' }]);
+  assert.ok(p.indexOf('RESPETALAS') >= 0 && p.indexOf('"origen":"documento"') >= 0 && p.indexOf('"discrepancia"') >= 0);
+});
+
+test('shrinkImagesForAI reduce a 1600 px lo grande, no toca lo chico; thumbDataUrl devuelve un JPEG chico', async function() {
+  var sharp = require('sharp');
+  var dir = fs.mkdtempSync(path.join(os.tmpdir(), 'evshrink-'));
+  try {
+    var big = path.join(dir, 'grande.png'), small = path.join(dir, 'chica.png');
+    await sharp({ create: { width: 3200, height: 1800, channels: 3, background: '#336699' } }).png().toFile(big);
+    await sharp({ create: { width: 800, height: 600, channels: 3, background: '#993366' } }).png().toFile(small);
+    var smallBefore = fs.readFileSync(small);
+    var n = await proxy.shrinkImagesForAI([big, small, path.join(dir, 'x.pdf')]);
+    assert.strictEqual(n, 1);
+    var m = await sharp(big).metadata();
+    assert.strictEqual(Math.max(m.width, m.height), 1600);
+    assert.strictEqual(m.width / m.height, 3200 / 1800);
+    assert.ok(fs.readFileSync(small).equals(smallBefore));
+    var du = await proxy.thumbDataUrl(big);
+    assert.ok(/^data:image\/jpeg;base64,/.test(du));
+    var tm = await sharp(Buffer.from(du.split(',')[1], 'base64')).metadata();
+    assert.ok(Math.max(tm.width, tm.height) <= 480);
+    assert.strictEqual(await proxy.thumbDataUrl(path.join(dir, 'x.pdf')), null);
+  } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+});

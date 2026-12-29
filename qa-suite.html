@@ -4229,7 +4229,7 @@ async function labelEvidence(i) {
     (d.thumbs || []).forEach(function(t){ thumbs[t.n] = t.dataUrl; });
     c.evidenceLabels = {
       contexto: d.contexto || '',
-      items: (d.items || []).map(function(it){ return { n: it.n, pasos: it.pasos || [], rol: it.rol, leyenda: it.leyenda || '', thumb: thumbs[it.n] || '' }; }),
+      items: (d.items || []).map(function(it){ return { n: it.n, pasos: it.pasos || [], rol: it.rol, leyenda: it.leyenda || '', origen: it.origen || '', discrepancia: it.discrepancia || '', thumb: thumbs[it.n] || '' }; }),
       omitidas: d.omitidas || [],
       filesKey: c.evidenceNames.join('|'),
       at: Date.now()
@@ -4329,6 +4329,8 @@ function evidenceLabelsHtml(cs, i) {
   if (stale) avisos.push('La evidencia cambió después de etiquetar: vuelve a etiquetar para que las etiquetas coincidan.');
   if (L.omitidas && L.omitidas.length) avisos.push('La IA no etiquetó la(s) imagen(es) '+L.omitidas.join(', ')+': complétalas a mano.');
   if (sinPrueba.length) avisos.push('Sin captura de prueba en el/los paso(s): '+sinPrueba.join(', ')+'.');
+  var conDisc = L.items.filter(function(it){ return it.discrepancia; }).map(function(it){ return it.n; });
+  if (conDisc.length) avisos.push('La IA vio algo distinto a lo que dice el documento en la(s) imagen(es) '+conDisc.join(', ')+': revisa su leyenda.');
   if (sinPaso.length) avisos.push('Imagen(es) sin paso asignado: '+sinPaso.join(', ')+' (quedan como contexto en el Word).');
   var rows = L.items.map(function(it, k){
     var chips = '';
@@ -4340,6 +4342,7 @@ function evidenceLabelsHtml(cs, i) {
       '<div style="width:92px;flex-shrink:0;text-align:center">' +
         (it.thumb ? '<a href="'+it.thumb+'" target="_blank" rel="noopener" title="Ver a tamaño original"><img src="'+it.thumb+'" style="max-width:92px;max-height:70px;border:1px solid var(--border);border-radius:4px"></a>' : '<div style="font-size:10px;color:var(--text3)">sin vista previa</div>') +
         '<div style="font-size:11px;font-weight:600;margin-top:2px">Imagen '+it.n+'</div>' +
+        (it.origen==='documento' ? '<div style="font-size:10px;color:var(--teal)" title="La leyenda y los pasos venían etiquetados en tu Word y se respetaron">del documento</div>' : '') +
       '</div>' +
       '<div style="flex:1;min-width:0">' +
         '<div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin-bottom:4px">' +
@@ -4349,6 +4352,7 @@ function evidenceLabelsHtml(cs, i) {
           '</select>' +
         '</div>' +
         '<input type="text" class="m2-select" style="width:100%" value="'+esc(it.leyenda)+'" placeholder="Leyenda: qué se ve en la captura" oninput="setLabelLeyenda('+i+','+k+',this.value)">' +
+        (it.discrepancia ? '<div style="font-size:11px;color:var(--orange);margin-top:3px">Ojo: '+esc(it.discrepancia)+'</div>' : '') +
       '</div>' +
       '<div style="display:flex;flex-direction:column;gap:2px">' +
         '<button type="button" class="btn btn-ghost" style="padding:0 7px" '+(k===0?'disabled':'')+' onclick="moveLabel('+i+','+k+',-1)" title="Subir">&#9650;</button>' +
@@ -5511,6 +5515,7 @@ function dossierBtnHtml() {
     '<div class="hu-export-hdr"><span class="hu-export-lbl">Dossier de Evidencias (paso a paso, resultado y evidencia real de cada caso ejecutado)</span></div>' +
     '<div class="hu-export-body">' +
       '<button class="exp-btn exp-pdf" onclick="exportEvidenceDossier_PDF()">Generar Dossier (PDF)</button>' +
+      (S.cases.some(labelsFresh) ? ' <button class="exp-btn exp-docx" onclick="downloadLabeledEvidenceWord()" title="Un Word con la evidencia etiquetada de los casos que ya la tienen">Word de evidencia etiquetada</button>' : '') +
     '</div>' +
   '</div>';
 }
